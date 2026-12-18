@@ -1,0 +1,18 @@
+﻿TEXTO DIRECTO (pdf-parse): length = 2
+First 300 chars: 
+
+
+node : D:\proyectos\renacer\auth\tmp_minaamp.js:19
+En línea: 37 Carácter: 46
++ ... -File -Encoding utf8 tmp_minaamp.js; node tmp_minaamp.js 2>&1 | Out-F ...
++                                          ~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (D:\proyectos\re...p_minaamp.js:19:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  const canvas = document.createElement("canvas");
+                 ^
+
+ReferenceError: document is not defined
+    at D:\proyectos\renacer\auth\tmp_minaamp.js:19:18
+
+Node.js v20.17.0

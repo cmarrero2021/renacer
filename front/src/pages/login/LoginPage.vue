@@ -31,6 +31,8 @@
               v-if="false" />
             <q-btn flat label="LEER CEDULA" color="primary" icon="credit_card" @click="leerCedula"
               :loading="cedulaLoading" v-if="false" />
+            <q-btn flat label="CARGAR RIF (Nuevo Formato)" color="accent" icon="upload_file"
+              @click="abrirDialogoCargarRif" :loading="rifNuevoLoading" />
           </div>
         </template>
 
@@ -215,6 +217,108 @@
 
         <q-card-actions align="right" class="q-px-md q-pb-md">
           <q-btn flat label="Cerrar" color="grey" v-close-popup />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
+
+    <!-- Diálogo Cargar RIF (Nuevo Formato) -->
+    <q-dialog v-model="showRifNuevoDialog" persistent>
+      <q-card style="min-width: 500px; max-width: 600px;">
+        <q-card-section class="bg-accent text-white row items-center">
+          <div class="text-h6">
+            <q-icon name="upload_file" class="q-mr-sm" />
+            Cargar Nuevo Formato de RIF
+          </div>
+          <q-space />
+          <q-btn icon="close" flat round dense v-close-popup />
+        </q-card-section>
+
+        <q-card-section>
+          <!-- Seleccionar archivo -->
+          <template v-if="!rifNuevoData && !rifNuevoError">
+            <p class="text-body2 q-mb-md">
+              Seleccione el comprobante del RIF en formato nuevo (RIF Digital v2.0 del SENIAT).
+              Los datos se extraerán automáticamente.
+            </p>
+
+            <div class="row q-gutter-sm items-center">
+              <div class="col">
+                <input ref="rifNuevoFileInput" type="file" accept=".pdf,.png,.jpg,.jpeg" style="display: none"
+                  @change="onRifNuevoFileSelected" />
+                <q-btn outline color="accent" icon="attach_file" :label="rifNuevoArchivo ? rifNuevoArchivo.name : 'Seleccionar archivo (PDF o imagen)'"
+                  class="full-width" no-caps :loading="rifNuevoLoading"
+                  @click="$refs.rifNuevoFileInput.click()" />
+              </div>
+              <div class="col-auto">
+                <q-btn unelevated color="accent" icon="cloud_upload" label="Procesar"
+                  @click="procesarRifNuevo" :loading="rifNuevoLoading" :disable="!rifNuevoArchivo" />
+              </div>
+            </div>
+
+            <div class="text-caption text-grey q-mt-sm">
+              Formatos aceptados: PDF, PNG, JPG (máx. 10 MB)
+            </div>
+          </template>
+
+          <!-- Error -->
+          <template v-else-if="rifNuevoError">
+            <q-banner class="bg-negative text-white" rounded>
+              <template v-slot:avatar>
+                <q-icon name="error" />
+              </template>
+              {{ rifNuevoError }}
+            </q-banner>
+          </template>
+
+          <!-- Datos extraídos -->
+          <template v-else-if="rifNuevoData">
+            <q-banner class="bg-positive text-white rounded q-mb-md">
+              <template v-slot:avatar>
+                <q-icon name="check_circle" />
+              </template>
+              Datos extraídos correctamente
+            </q-banner>
+
+            <div class="q-pa-md bg-grey-2 rounded-borders">
+              <div class="q-mb-md">
+                <strong class="text-secondary">Número del RIF:</strong>
+                <div class="text-h6 q-mt-xs">{{ rifNuevoData.rif || 'No encontrado' }}</div>
+              </div>
+
+              <q-separator class="q-my-md" />
+
+              <div class="q-mb-md">
+                <strong class="text-secondary">Nombre del Centro:</strong>
+                <div class="text-subtitle1 q-mt-xs">{{ rifNuevoData.nombre || 'No encontrado' }}</div>
+              </div>
+
+              <q-separator class="q-my-md" />
+
+              <div class="q-mb-md">
+                <strong class="text-secondary">Dirección (Domicilio Fiscal):</strong>
+                <div class="text-subtitle1 q-mt-xs">{{ rifNuevoData.domicilioFiscal || 'No encontrado' }}</div>
+              </div>
+
+              <q-separator class="q-my-md" />
+
+              <div class="row q-col-gutter-sm">
+                <div class="col-6">
+                  <strong class="text-grey-7">Fecha Inscripción:</strong>
+                  <div class="text-body1">{{ rifNuevoData.fechaInscripcion || 'No encontrada' }}</div>
+                </div>
+                <div class="col-6">
+                  <strong class="text-grey-7">N° Comprobante:</strong>
+                  <div class="text-body1">{{ rifNuevoData.comprobante || 'No encontrado' }}</div>
+                </div>
+              </div>
+            </div>
+          </template>
+        </q-card-section>
+
+        <q-card-actions align="right" class="q-px-md q-pb-md">
+          <q-btn flat label="Cerrar" color="grey" v-close-popup />
+          <q-btn v-if="rifNuevoData" flat label="Probar otro archivo" color="accent" icon="refresh"
+            @click="resetRifNuevo" />
         </q-card-actions>
       </q-card>
     </q-dialog>
@@ -687,6 +791,95 @@ const leerRIF = async () => {
     rifError.value = error.response?.data?.error || "Error de conexión al leer RIF";
   } finally {
     rifLoading.value = false;
+  }
+};
+
+// ==========================================
+// CARGAR RIF NUEVO FORMATO (desde login, sin auth)
+// ==========================================
+const showRifNuevoDialog = ref(false);
+const rifNuevoLoading = ref(false);
+const rifNuevoArchivo = ref(null);
+const rifNuevoData = ref(null);
+const rifNuevoError = ref("");
+const rifNuevoFileInput = ref(null);
+
+const abrirDialogoCargarRif = () => {
+  resetRifNuevo();
+  showRifNuevoDialog.value = true;
+};
+
+const resetRifNuevo = () => {
+  rifNuevoArchivo.value = null;
+  rifNuevoData.value = null;
+  rifNuevoError.value = "";
+  rifNuevoLoading.value = false;
+  if (rifNuevoFileInput.value) rifNuevoFileInput.value.value = "";
+};
+
+const onRifNuevoFileSelected = (event) => {
+  const file = event.target.files?.[0];
+  if (!file) {
+    rifNuevoArchivo.value = null;
+    return;
+  }
+  rifNuevoArchivo.value = file;
+};
+
+// Convierte un File a base64 (sin el prefijo data:...;base64,)
+const leerArchivoRifComoBase64 = (file) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("No se pudo leer el archivo"));
+    reader.readAsDataURL(file);
+  });
+
+const procesarRifNuevo = async () => {
+  const file = rifNuevoArchivo.value;
+  if (!file) {
+    Notify.create({ message: "Seleccione un archivo RIF.", color: "negative", position: "top", timeout: 3000 });
+    return;
+  }
+  if (!/\.(pdf|png|jpe?g)$/i.test(file.name)) {
+    Notify.create({ message: "El archivo debe ser PDF o imagen (PNG/JPG).", color: "negative", position: "top", timeout: 4000 });
+    return;
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    Notify.create({ message: "El archivo no puede superar los 10 MB.", color: "negative", position: "top", timeout: 4000 });
+    return;
+  }
+
+  rifNuevoLoading.value = true;
+  rifNuevoError.value = "";
+  rifNuevoData.value = null;
+
+  try {
+    const base64 = await leerArchivoRifComoBase64(file);
+    const response = await axios.post(
+      `${authApiUrl}/read-rif-upload`,
+      { archivoBase64: base64, nombreArchivo: file.name },
+      { timeout: 180000 }
+    );
+
+    if (response.data?.success) {
+      rifNuevoData.value = response.data.data;
+      Notify.create({
+        message: "Datos del RIF extraídos correctamente.",
+        color: "positive", position: "top", timeout: 3500, icon: "check_circle",
+      });
+    } else {
+      rifNuevoError.value = response.data?.error || "No se pudieron extraer los datos del RIF.";
+    }
+  } catch (error) {
+    const data = error.response?.data;
+    rifNuevoError.value = data?.error || "Error de conexión al procesar el archivo RIF.";
+  } finally {
+    rifNuevoLoading.value = false;
   }
 };
 

@@ -4,6 +4,14 @@ const pdf = require('pdf-parse');
 const Jimp = require('jimp');
 const { createWorker } = require('tesseract.js');
 
+// Jimp v1.x cambió su API pública: `Jimp.read()` ya no existe en el export
+// raíz y `Jimp.MIME_PNG` fue reemplazado por `Jimp.JimpMime.png`.
+// Se normalizan aquí para no depender de la versión instalada.
+const jimpRead = (buf) => (Jimp.Jimp && typeof Jimp.Jimp.read === 'function'
+  ? Jimp.Jimp.read(buf)
+  : Jimp.read(buf));
+const JIMP_MIME_PNG = (Jimp.JimpMime && Jimp.JimpMime.png) || Jimp.MIME_PNG || 'image/png';
+
 // ─── Helper: renderiza una página del PDF a PNG ───
 const renderPdfPage = async (pdfBuffer, pageNumber = 1, scale = 2) => {
   const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -31,11 +39,11 @@ const renderPdfPage = async (pdfBuffer, pageNumber = 1, scale = 2) => {
 // ─── Helper: preprocesa imagen para mejorar OCR ───
 const preprocesarImagen = async (imageBuffer) => {
   try {
-    const img = await Jimp.read(imageBuffer);
+    const img = await jimpRead(imageBuffer);
     const { width } = img.bitmap;
     if (width < 2000) img.scale(2000 / width);
     img.greyscale().normalize().contrast(0.2);
-    return await img.getBufferAsync(Jimp.MIME_PNG);
+    return await img.getBufferAsync(JIMP_MIME_PNG);
   } catch {
     return imageBuffer;
   }
@@ -57,11 +65,14 @@ const scanBandsForRif = async (image) => {
   let found = null;
 
   try {
+    // Primero, intentamos reconocer bandas verticales en busca de RIF + nombre
     for (let y = 0.08; y < 0.62; y += 0.05) {
       const y1 = Math.round(height * y);
       const y2 = Math.round(height * Math.min(y + 0.12, 1.0));
+      if (y2 <= y1 || y2 > height) continue;
       const crop = image.clone().crop(0, y1, width, y2 - y1);
-      const cropBuf = await crop.getBufferAsync(Jimp.MIME_PNG);
+      if (!crop) continue;
+      const cropBuf = await crop.getBufferAsync(JIMP_MIME_PNG);
       const { data: { text } } = await worker.recognize(cropBuf);
 
       const allLines = text.split('\n').map(l => l.trim()).filter(l => l.length > 0);
@@ -79,6 +90,27 @@ const scanBandsForRif = async (image) => {
       }
       if (found && found.rif) break;
     }
+
+    // Si no encontramos en bandas, intentamos buscar el RIF en el texto completo de la imagen
+    if (!found) {
+      const fullBuf = await image.getBufferAsync(JIMP_MIME_PNG);
+      const { data: { text } } = await worker.recognize(fullBuf);
+      const allLines = text.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+      // Buscar patrón RIF: letra + 8 dígitos + dígito check (ej. G-200171774 o G200171774)
+      const rifRegex = /([JVGEP])\s*-\s*(\d{8})\s*-\s*(\d)|([JVGEP])\s*(\d{8})\s*-\s*(\d)/i;
+      for (const line of allLines) {
+        const m = line.match(rifRegex);
+        if (m) {
+          const letra = m[1] || m[3];
+          const numero = m[2] || m[4];
+          const check = m[3] || m[5];
+          found = { rif: `${letra}-${numero}${check}`, nombre: '' };
+          break;
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[scanBandsForRif] error:', err.message);
   } finally {
     await worker.terminate();
   }
@@ -343,6 +375,8 @@ const parseRifText = (text) => {
     rifData.nombre = cleanNombre(nameParts.join(' '));
   }
 
+  // Capturar DOMICILIO FISCAL con la etiqueta explícita.
+  // (el respaldo por líneas se retiró: corrompía el texto, p.ej. cortaba "URBANIZACION")
   const mDom = text.match(/DOMICILIO\s+FISCAL\s+([\s\S]*?)(?:\(Este|FECHA DE)/i);
   if (mDom) rifData.domicilioFiscal = mDom[1].replace(/\s+/g, ' ').trim();
 
@@ -365,6 +399,94 @@ const parseRifText = (text) => {
   return rifData;
 };
 
+// ─── Parser de texto de RIF Digital v2.0 (PDF digital / OCR con palabras separadas) ───
+// En estos PDFs cada palabra suele venir en su propia línea y las etiquetas pueden
+// estar partidas ("Domicilio", "fiscal"). Se normaliza el texto y se ancla a etiquetas.
+const parseRifTextoDigital = (text) => {
+  const out = { comprobante: '', rif: '', nombre: '', domicilioFiscal: '', fechaInscripcion: '', fechaUltimaActualizacion: '', fechaVencimiento: '', serial: '' };
+  if (!text) return out;
+  const norm = text.replace(/\r/g, '').replace(/\s+/g, ' ').trim();
+  const up = norm.toUpperCase();
+
+  // Serial del comprobante (ej. 5200171774-MXY, 5200042478-IRX).
+  // En el RIF Digital v2.0 el serial contiene el número de RIF: el primer dígito
+  // es el subtipo del documento y los 9 restantes son el RIF (sin la letra).
+  const mSerialUp = up.match(/\b(\d{9,12})-([A-Z][A-Z0-9]{1,5})\b/);
+  if (mSerialUp) out.serial = `${mSerialUp[1]}-${mSerialUp[2]}`;
+
+  // RIF: G200042478 (a veces con guiones)
+  const mRif = up.match(/\b([JVGEPC])\s*-?\s*(\d{8})\s*-?\s*(\d)\b/);
+  if (mRif) {
+    out.rif = `${mRif[1]}-${mRif[2]}${mRif[3]}`;
+  } else if (mSerialUp) {
+    // Derivar el RIF desde el serial (el token "G200171774" puede no aparecer en el OCR)
+    const digitos = mSerialUp[1].replace(/\D/g, '');
+    const rifNum = digitos.length === 10 ? digitos.slice(1) : digitos; // quitar dígito de subtipo
+    if (/^\d{9}$/.test(rifNum)) {
+      const letraPorInicial = { '1': 'V', '2': 'G', '3': 'J', '8': 'E', '9': 'P' };
+      const letra = letraPorInicial[rifNum.charAt(0)] || 'G';
+      out.rif = `${letra}-${rifNum}`;
+    }
+  }
+
+  // Nombre: tras el RIF hasta "Fecha de inscripción"; si no hay RIF en el texto,
+  // se ancla tras la etiqueta "REGISTRO DE INFORMACIÓN FISCAL".
+  const mNombreRif = up.match(/\b([JVGEPC])\s*-?\s*\d{8}\s*-?\s*\d\s+([\s\S]*?)(?=\s+FECHA\s+DE\s+INSCRIPCI|$)/);
+  if (mNombreRif) {
+    out.nombre = mNombreRif[2];
+  } else {
+    const mNombreEtiqueta = up.match(/REGISTRO\s+DE\s+INFORMACI[OÓ]N\s+FISCAL\s+([\s\S]*?)(?=\s+FECHA\s+DE\s+INSCRIPCI|\s+UNIDAD\s+DE\s+ADSCRIPCI|\s+DOMICILIO\s+FISCAL|$)/);
+    if (mNombreEtiqueta) out.nombre = mNombreEtiqueta[1];
+  }
+  if (out.nombre) {
+    out.nombre = out.nombre
+      .replace(/[^A-ZÁÉÍÓÚÑÜ0-9&.,\-\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Domicilio fiscal: entre "Domicilio fiscal" y el siguiente bloque conocido
+  const mDom = up.match(/DOMICILIO\s+FISCAL\s+(.*?)(?=\s+(?:ECONOM[IÍ]A|FIRMA\s+AUTORIZADA|CONDICI[OÓ]N|ESTE\s+COMPROBANTE|\d{9,12}-[A-Z]|SERVICIO\s+NACIONAL)|$)/);
+  if (mDom) {
+    out.domicilioFiscal = mDom[1]
+      .replace(/\bJ\b/g, '')          // strip stray single-letter OCR noise
+      .replace(/[^A-ZÁÉÍÓÚÑÜ0-9&.,#/\-\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Fecha de inscripción
+  let mInsc = up.match(/FECHA\s+DE\s+INSCRIPCI[OÓ]N\s+(\d{2}\/\d{2}\/\d{4})/);
+  if (!mInsc) {
+    // Layouts like "Fecha de inscripción Última actualización\n26/07/2024 21/08/2026"
+    const mTwoLine = up.match(/FECHA\s+DE\s+INSCRIPCI[OÓ]N[\s\S]{0,30}?(\d{2}\/\d{2}\/\d{4})/);
+    if (mTwoLine) out.fechaInscripcion = mTwoLine[1];
+  }
+  if (mInsc) out.fechaInscripcion = mInsc[1];
+
+  // Última actualización
+  let mAct = up.match(/(?:Ú?LTIMA\s+)?ACTUALIZACI[OÓ]N\s+(\d{2}\/\d{2}\/\d{4})/);
+  if (!mAct) {
+    const mTwoLineAct = up.match(/(?:Ú?LTIMA\s+)?ACTUALIZACI[OÓ]N[\s\S]{0,30}?(\d{2}\/\d{2}\/\d{4})/);
+    if (mTwoLineAct) out.fechaUltimaActualizacion = mTwoLineAct[1];
+  }
+  if (mAct) out.fechaUltimaActualizacion = mAct[1];
+
+  // Fecha de vencimiento (si existe)
+  const mVen = up.match(/VENCIMIENTO\s*:?\s*(\d{2}\/\d{2}\/\d{4})/);
+  if (mVen) out.fechaVencimiento = mVen[1];
+
+  // Comprobante (Nro. del comprobante de RIF)
+  const mComp = up.match(/COMPROBANTE\s+DE\s+RIF[\s\S]*?NRO\.?\s*:?\s*([A-Z0-9]{8,})/);
+  if (mComp) out.comprobante = mComp[1];
+
+  // Serial: 5200042478-IRX
+  const mSerial = up.match(/\b(\d{9,12})-([A-Z][A-Z0-9]{1,5})\b/);
+  if (mSerial) out.serial = `${mSerial[1]}-${mSerial[2]}`;
+
+  return out;
+};
+
 // ─── Lógica core de extracción de RIF (reutilizada por ambos endpoints) ───
 const extractRifData = async (fileBuffer, isPdf) => {
   const rifData = {
@@ -380,14 +502,14 @@ const extractRifData = async (fileBuffer, isPdf) => {
       const parsed = await pdf(fileBuffer);
       const text = parsed.text || '';
       if (text.trim()) {
-        rifData.comprobante = parseRifText(text).comprobante;
-        rifData.rif = parseRifText(text).rif;
-        rifData.nombre = parseRifText(text).nombre;
-        rifData.domicilioFiscal = parseRifText(text).domicilioFiscal;
-        rifData.fechaInscripcion = parseRifText(text).fechaInscripcion;
-        rifData.fechaUltimaActualizacion = parseRifText(text).fechaUltimaActualizacion;
-        rifData.fechaVencimiento = parseRifText(text).fechaVencimiento;
-        rifData.serial = parseRifText(text).serial;
+        rifData.comprobante = parseRifTextoDigital(text).comprobante;
+        rifData.rif = parseRifTextoDigital(text).rif;
+        rifData.nombre = parseRifTextoDigital(text).nombre;
+        rifData.domicilioFiscal = parseRifTextoDigital(text).domicilioFiscal;
+        rifData.fechaInscripcion = parseRifTextoDigital(text).fechaInscripcion;
+        rifData.fechaUltimaActualizacion = parseRifTextoDigital(text).fechaUltimaActualizacion;
+        rifData.fechaVencimiento = parseRifTextoDigital(text).fechaVencimiento;
+        rifData.serial = parseRifTextoDigital(text).serial;
         metodo = 'texto';
       }
     } catch { /* seguir a OCR */ }
@@ -400,31 +522,37 @@ const extractRifData = async (fileBuffer, isPdf) => {
     console.log('[DEBUG2] isPdf:', isPdf, '||ocrText length:', ocrText?.length || 0, '||rifData.rif:', rifData.rif, '||rifData.nombre:', rifData.nombre);
     if (ocrText) {
       console.log('[DEBUG2] ocrText preview:', ocrText.substring(0, 200));
-      const ocrData = parseRifText(ocrText);
+      const ocrData = parseRifTextoDigital(ocrText);
       for (const k of Object.keys(rifData)) {
         if (!rifData[k] && ocrData[k]) rifData[k] = ocrData[k];
       }
       // Intento 2b: si aún falta nombre o dirección, prueba el parser del formato nuevo (RIF Digital v2.0)
+      // pero SOLO si parseRifTextoDigital no ya nos dio datos críticos
       if (!rifData.nombre || !rifData.domicilioFiscal) {
         console.log('[DEBUG2] Entering parseRifNuevoFormato fallback...');
         const nuevo = parseRifNuevoFormato(ocrText);
         console.log('[DEBUG2] parseRifNuevoFormato result:', JSON.stringify(nuevo));
-        if (nuevo.rif) { console.log('[DEBUG] parseRifNuevoFormato gave rif:', nuevo.rif); rifData.rif = nuevo.rif; }
+        // Si el parser nuevo no devolvió nada crítico, ya probamos parseRifTextoDigital arriba, así que continuar a scanBands
+        if (nuevo.rif && !rifData.rif) { console.log('[DEBUG] parseRifNuevoFormato gave rif:', nuevo.rif); rifData.rif = nuevo.rif; }
         if (nuevo.nombre && !rifData.nombre) { console.log('[DEBUG] parseRifNuevoFormato gave nombre:', nuevo.nombre); rifData.nombre = nuevo.nombre; }
         if (nuevo.domicilioFiscal && !rifData.domicilioFiscal) { console.log('[DEBUG] parseRifNuevoFormato gave domicilio:', nuevo.domicilioFiscal); rifData.domicilioFiscal = nuevo.domicilioFiscal; }
-        // Fallback: si el parser nuevo no capturó nada pero ya teníamos RIF de la etapa 1/2, intenta extraer nombre por banda
-        if (!rifData.nombre && rifData.rif) {
-          console.log('[DEBUG] Trying band-scan fallback for nombre...');
-          const imgSource = await renderPdfPage(fileBuffer, 1, 3);
-          const image = await Jimp.read(imgSource);
+        // Si aquí entramos, significa que parseRifNuevoFormato no capturó nada; continuar a scanBands abajo
+      }
+      // Intento 2c: scanBandsForRif (solo si todo falla)
+      if (!rifData.rif) {
+        console.log('[DEBUG] Trying band-scan fallback for RIF...');
+        // renderizar a 300dpi para scanBands
+        const imgSource = await renderPdfPage(fileBuffer, 1, 3);
+        try {
+          const image = await jimpRead(imgSource);
           const band = await scanBandsForRif(image);
           if (band) {
             if (band.rif) rifData.rif = band.rif;
             if (band.nombre && !rifData.nombre) rifData.nombre = band.nombre;
           }
-        }
+        } catch (e) { console.error('[scanBands] error:', e.message); }
       }
-      metodo = isPdf ? 'ocr' : 'ocr-imagen';
+      metodo = isPdf ? 'ocr-imagen' : 'ocr-imagen';
     } else {
       console.log('[DEBUG2] ocrText is empty/falsy, skipping OCR stage');
     }
@@ -435,7 +563,7 @@ const extractRifData = async (fileBuffer, isPdf) => {
     const imgSource = isPdf
       ? await renderPdfPage(fileBuffer, 1, 3)
       : await preprocesarImagen(fileBuffer);
-    const image = await Jimp.read(imgSource);
+    const image = await jimpRead(imgSource);
     const band = await scanBandsForRif(image);
     if (band) {
       if (band.rif) rifData.rif = band.rif;

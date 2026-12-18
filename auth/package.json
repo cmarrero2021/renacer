@@ -20,6 +20,7 @@
         "moment-timezone": "^0.6.0",
         "nodemailer": "^10.6.7",
         "pdf-parse": "^1.1.1",
+        "pdfjs-dist": "^5.4.624",
         "pg": "^8.13.1",
         "tesseract.js": "^5.1.1",
         "ws": "^8.19.0"
